@@ -1,5 +1,6 @@
 streamlit>=1.53
 onnxruntime
+onnx>=1.16
 numpy
 pandas
 Pillow

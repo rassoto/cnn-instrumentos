@@ -1,80 +1,91 @@
 import json
+import hashlib
 from pathlib import Path
 import numpy as np
-import pandas as pd
-import streamlit as st
+import onnx
 import onnxruntime as ort
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
-BASE_DIR = Path(__file__).resolve().parent
-import hashlib
-from urllib.request import urlopen
-from PIL import ImageOps
+NOMBRES = ["Banjo", "Guitarra"]
+RECHAZO = "Instrumento no reconocido"
 
-SHA_MOVIL = "c0c3f76d93fa3fd6580652a45618618a220fced18babf65774ed169de0432ad5"
-PESOS = "mobilenetv2-12.onnx"
-ORIGEN = "https://media.githubusercontent.com/media/onnx/models/"
-RUTA = "/validated/vision/classification/mobilenet/model/" + PESOS
-REVISION = "c5cae0f1942c8d7727372c7b1f6b485aa39e4421"
-UMBRAL = 0.02
-FACTOR = 10
-NOMBRES = {"banjo": "Banjo", "guitar": "Guitarra"}
-
-def sesion(fuente):
+def abrir_cnn(ruta):
+    # Una sola red. La copia en memoria expone el primer MaxPool para medir sus activaciones.
+    grafo = onnx.load(str(ruta))
+    pools = [n for n in grafo.graph.node if n.op_type == "MaxPool"]
+    if len(pools) != 3 or len(grafo.graph.output) != 1:
+        raise ValueError("Arquitectura distinta de la CNN del NB07.")
+    capa = pools[0].output[0]
+    extra = onnx.helper.make_tensor_value_info(capa, onnx.TensorProto.FLOAT, [None, 32, 112, 112])
+    grafo.graph.output.append(extra)
+    onnx.checker.check_model(grafo)
     config = ort.SessionOptions()
     config.intra_op_num_threads = 2
     config.inter_op_num_threads = 1
-    return ort.InferenceSession(fuente, sess_options=config, providers=["CPUExecutionProvider"])
+    red = ort.InferenceSession(grafo.SerializeToString(), sess_options=config,
+                               providers=["CPUExecutionProvider"])
+    entrada = red.get_inputs()[0]
+    if list(entrada.shape[1:]) != [224, 224, 3] or red.get_outputs()[0].shape[-1] != 2:
+        raise ValueError("La forma de entrada o de salida no coincide con el NB07.")
+    return red
 
-def obtener_verificador():
-    # El ejecutable incluye el modelo fuera del directorio de los seis archivos.
-    local = BASE_DIR.parent / "auxiliar" / PESOS
-    if local.is_file():
-        datos = local.read_bytes()
-        if hashlib.sha256(datos).hexdigest() != SHA_MOVIL:
-            raise ValueError("El verificador local no superó el control de integridad.")
-        return sesion(datos)
-    # Solo se solicitan pesos públicos. La foto no se envía a ningún servicio de reconocimiento.
-    for referencia in (REVISION, "main"):
-        try:
-            with urlopen(ORIGEN + referencia + RUTA, timeout=18) as respuesta:
-                datos = respuesta.read(14_000_000)
-            if hashlib.sha256(datos).hexdigest() == SHA_MOVIL:
-                return sesion(datos)
-        except (OSError, ValueError):
-            continue
-    raise RuntimeError("No se pudo descargar o verificar MobileNetV2. Revisa tu conexión e inténtalo de nuevo.")
+def describir(foto, red):
+    # Exactamente la vista usada por la CNN del NB07.
+    rgb = foto.convert("RGB").resize((224, 224), Image.Resampling.BILINEAR)
+    x = np.asarray(rgb, dtype=np.float32)[None]
+    p, mapas = red.run(None, {red.get_inputs()[0].name: x})
+    p = p[0]
+    if not np.isfinite(p).all() or not np.isclose(p.sum(), 1, atol=1e-5):
+        raise ValueError("Probabilidades inválidas.")
+    a = mapas[0]
+    dx = np.diff(a, axis=2)
+    dy = np.diff(a, axis=1)
+    variacion = (np.abs(dx).mean((1,2)) + np.abs(dy).mean((1,2))) / 2
+    dx, dy = dx[:, :-1, :], dy[:, :, :-1]
+    xx = (dx*dx).mean((1,2))
+    yy = (dy*dy).mean((1,2))
+    xy = (dx*dy).mean((1,2))
+    orientacion = np.hypot(xx-yy, 2*xy) / (xx+yy+1e-8)
+    return p, np.stack([variacion, orientacion]).astype(np.float64)
 
-def evaluar_foto(imagen, cnn, movil):
-    rgb = ImageOps.exif_transpose(imagen).convert("RGB")
-    directa = rgb.resize((224, 224), Image.Resampling.BILINEAR)
-    x = np.asarray(directa, dtype=np.float32)
-    p = cnn.run(None, {cnn.get_inputs()[0].name: x[None]})[0][0]
-    if p.shape != (2,) or not np.isfinite(p).all() or not np.isclose(p.sum(), 1, atol=1e-5):
-        raise ValueError("La CNN devolvió una salida inválida.")
-    # Segunda vista sin deformar el instrumento ni recortar el mástil.
-    ajustada = ImageOps.pad(rgb, (224, 224), method=Image.Resampling.BILINEAR, color=(127, 127, 127))
-    vistas = np.stack([x, np.asarray(ajustada, dtype=np.float32)])
-    media = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    desv = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    t = ((vistas / 255 - media) / desv).transpose(0, 3, 1, 2)
-    logits = movil.run(None, {movil.get_inputs()[0].name: t})[0]
-    if logits.shape != (2, 1000) or not np.isfinite(logits).all():
-        raise ValueError("La salida de MobileNetV2 es incompatible.")
-    exps = np.exp(logits - logits.max(axis=1, keepdims=True))
-    q = (exps / exps.sum(axis=1, keepdims=True)).mean(axis=0)
-    # ImageNet, índices desde cero. Se agrupan guitarra acústica y eléctrica.
-    afines = np.array([q[420], q[402] + q[546]])
-    evidencia = float(afines.sum())
-    aceptada = evidencia >= UMBRAL and FACTOR * evidencia >= float(q.max())
-    resultado = {"cnn": p, "evidencia": evidencia, "maximo": float(q.max()),
-                 "indice": None, "combinada": None}
-    if aceptada:
-        mezcla = (p + afines / evidencia) / 2
-        resultado.update(indice=int(mezcla.argmax()), combinada=mezcla)
-    return resultado
+def distancia(x, perfil):
+    z = (x - np.asarray(perfil["media"])) / np.asarray(perfil["escala"])
+    d2 = np.einsum("...i,ij,...j->...", z, np.asarray(perfil["precision"]), z)
+    return np.sqrt(np.maximum(d2, 0))
+
+def ajustar_perfiles(entrenamiento, validacion):
+    # No se utilizan etiquetas de prueba ni fotografías externas para calcular estos valores.
+    perfiles = []
+    for i in range(2):
+        x = entrenamiento[:, i, :]
+        media = x.mean(axis=0)
+        escala = np.maximum(x.std(axis=0), 1e-6)
+        z = (x - media) / escala
+        cov = z.T @ z / len(z)
+        precision = np.linalg.inv(cov + 0.10 * np.eye(cov.shape[0]))
+        perfil = dict(media=media.tolist(), escala=escala.tolist(), precision=precision.tolist())
+        perfil["limite"] = float(np.quantile(distancia(validacion[:, i, :], perfil), 0.96))
+        perfiles.append(perfil)
+    return perfiles
+
+def decidir(p, rasgos, perfiles):
+    razones = np.array([distancia(rasgos[i], perfil) / perfil["limite"]
+                        for i, perfil in enumerate(perfiles)])
+    if razones.shape != (2,) or not np.isfinite(razones).all():
+        raise ValueError("No se pudo validar la entrada.")
+    indice = int(np.argmax(p)) if max(razones) <= 1.0 else None
+    return dict(indice=indice, clase=RECHAZO if indice is None else NOMBRES[indice],
+                probabilidades=p, razones=razones)
+
+def predecir_foto(foto, red, perfiles):
+    p, rasgos = describir(foto, red)
+    return decidir(p, rasgos, perfiles)
 
 
+
+import pandas as pd
+import streamlit as st
+BASE_DIR = Path(__file__).resolve().parent
 
 @st.cache_data
 def cargar_metadatos():
@@ -89,13 +100,22 @@ def cargar_metadatos():
     return clases, contrato
 
 
-@st.cache_resource(show_spinner="Preparando la CNN y el verificador…")
-def cargar_modelos():
-    red = sesion(str(BASE_DIR / "modelo_cnn.onnx"))
-    entrada, salida = red.get_inputs()[0], red.get_outputs()[0]
-    if list(entrada.shape[1:]) != [224, 224, 3] or salida.shape[-1] != 2 or entrada.type != "tensor(float)":
-        raise ValueError("El modelo no coincide con el contrato del NB05.")
-    return red, obtener_verificador()
+@st.cache_resource(show_spinner="Cargando la CNN del proyecto…")
+def cargar_recursos():
+    _, contrato = cargar_metadatos()
+    ruta = BASE_DIR / "modelo_cnn.onnx"
+    perfil = contrato["rechazo"]
+    if hashlib.sha256(ruta.read_bytes()).hexdigest() != perfil["sha256"]:
+        raise ValueError("El perfil de referencia corresponde a otra versión del modelo.")
+    if len(perfil["perfiles"]) != 2:
+        raise ValueError("Faltan los perfiles del entrenamiento.")
+    return abrir_cnn(ruta), perfil["perfiles"]
+
+def mostrar_probabilidades(r):
+    tabla = pd.DataFrame({"Instrumento": NOMBRES, "Probabilidad": r["probabilidades"]})
+    st.dataframe(tabla, hide_index=True, width="stretch",
+                 column_config={"Probabilidad":st.column_config.NumberColumn(format="percent")})
+    st.bar_chart(tabla.set_index("Instrumento")["Probabilidad"], color="#277465", height=175)
 
 def porcentaje(v):
     return f"{v:.2%}".replace(".", ",").replace("%", " %")
@@ -133,9 +153,9 @@ def main():
     [data-testid="stExpander"] summary {color:#193c39}
     </style>
     <section class="portada">
-    <small>VISIÓN ARTIFICIAL  /  NB08 · 2.0</small>
+    <small>VISIÓN ARTIFICIAL  /  NB08 · 3.0</small>
     <h1>Cuerdas</h1>
-    <p>Sube una foto para identificar un banjo o una guitarra. Si la imagen no coincide, te lo indicaremos.</p>
+    <p>¿Banjo o guitarra? Sube una foto para identificar el instrumento con la CNN del proyecto.</p>
     <svg viewBox="0 0 215 200" aria-hidden="true" fill="none" stroke="#f6d6a0" stroke-width="2">
     <g transform="rotate(17 64 119)"><circle cx="55" cy="141" r="41" fill="#2b5651"/><circle cx="55" cy="141" r="34"/><circle cx="55" cy="141" r="38" stroke-dasharray="2,8" stroke-width="3"/>
     <path d="M47 106V20L42 10V-8H68V10L63 20V106M42 148H68M51 8V163H59V8M55 8V163"/><path d="M47 44H63M47 58H63M47 72H63M47 86H63"/></g>
@@ -148,9 +168,9 @@ def main():
 
     try:
         class_names, contrato = cargar_metadatos()
-        session, movil = cargar_modelos()
+        red, perfiles = cargar_recursos()
     except Exception as exc:
-        st.error(f"No se pudieron preparar los modelos. {exc}")
+        st.error(f"No se pudo cargar la CNN. {exc}")
         st.stop()
 
     st.markdown('<div class="paso">01  /  TU FOTOGRAFÍA</div>', unsafe_allow_html=True)
@@ -170,7 +190,7 @@ def main():
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
             st.error("El archivo no es una imagen válida.")
             st.stop()
-        vista = ImageOps.exif_transpose(imagen).convert("RGB")
+        vista = imagen.convert("RGB")
         vista.thumbnail((440, 300))
         izquierda, derecha = st.columns([1, 1.15],gap="medium")
         with izquierda:
@@ -180,40 +200,34 @@ def main():
             clasificar = st.button("Clasificar", type="primary", width="stretch")
             if clasificar:
                 try:
-                    r = evaluar_foto(imagen, session, movil)
+                    r = predecir_foto(imagen, red, perfiles)
                 except Exception:
-                    st.error("No se pudo analizar la imagen. Prueba con otra fotografía.")
+                    st.error("No se pudo analizar la foto. Prueba con otra imagen PNG o JPG.")
                     st.stop()
                 if r["indice"] is None:
-                    st.markdown('<div class="resultado fuera"><small>FUERA DE LAS CLASES</small><b>Instrumento no reconocido</b><p>No identifico un banjo ni una guitarra en esta imagen.</p></div>', unsafe_allow_html=True)
-                    st.caption("Si aparece uno de los dos, vuelve a intentarlo con una foto más clara y el instrumento completo.")
+                    st.markdown('<div class="resultado fuera"><small>FUERA DEL PATRÓN APRENDIDO</small><b>Instrumento no reconocido</b><p>No puedo identificar un banjo ni una guitarra en esta imagen.</p></div>', unsafe_allow_html=True)
+                    st.caption("Si aparece uno de los dos, prueba con otra foto donde se vea completo y con buena luz.")
                 else:
-                    indice = r["indice"]
-                    nombre = NOMBRES[class_names[indice]]
-                    confianza = float(r["combinada"][indice])
-                    st.markdown(f'<div class="resultado"><small>INSTRUMENTO IDENTIFICADO</small><b>{nombre}</b><p>Confianza combinada · {porcentaje(confianza)}</p></div>', unsafe_allow_html=True)
+                    confianza = float(r["probabilidades"][r["indice"]])
+                    st.markdown(f'<div class="resultado"><small>PREDICCIÓN DE LA CNN</small><b>{r["clase"]}</b><p>Confianza · {porcentaje(confianza)}</p></div>', unsafe_allow_html=True)
                     if confianza < 0.60:
-                        st.warning("La decisión es ajustada. Prueba con una foto del instrumento completo.")
+                        st.warning("Confianza inferior al 60 %. Prueba con otra foto del instrumento completo.")
         if clasificar:
             if r["indice"] is not None:
-                st.markdown('<div class="paso">03  /  PUNTUACIONES POR INSTRUMENTO</div>', unsafe_allow_html=True)
-                for i, c in enumerate(class_names):
-                    st.progress(float(np.clip(r["combinada"][i], 0, 1)), text=f"{NOMBRES[c]} · {porcentaje(r['combinada'][i])}")
-                st.caption("La puntuación combina dos modelos. No garantiza que la identificación sea correcta.")
-            with st.expander("Ver detalles técnicos y probabilidades de la CNN del NB05", expanded=False):
-                st.write(f"MobileNetV2 asignó {porcentaje(r['evidencia'])} en total a banjo, guitarra acústica y guitarra eléctrica.")
+                st.markdown('<div class="paso">03  /  PROBABILIDADES DE LA CNN</div>', unsafe_allow_html=True)
+                mostrar_probabilidades(r)
+            with st.expander("Cómo se tomó esta decisión"):
+                st.write("El filtro compara dos características de la imagen con las fotos de entrenamiento. Un valor superior a 1 en cualquiera de ellas activa el rechazo.")
+                v, o = r["razones"]
+                st.write(f"Variación de los bordes · {v:.3f}   /   Orientación · {o:.3f}".replace(".", ","))
                 if r["indice"] is None:
-                    st.write("La foto no pasó el filtro. Estas dos probabilidades son solo la salida de la CNN original y se descartan para la identificación.")
-                else:
-                    st.write("La foto pasó el filtro. La decisión final combina la CNN original con el verificador.")
-                tabla = pd.DataFrame({"Clase": [NOMBRES[c] for c in class_names], "CNN original": r["cnn"]})
-                st.dataframe(tabla, hide_index=True, width="stretch",
-                             column_config={"CNN original": st.column_config.NumberColumn(format="percent")})
-                st.bar_chart(tabla.set_index("Clase")["CNN original"], color="#277465", height=175)
-    with st.expander("Cómo funciona la clasificación"):
-        st.write("La CNN del NB05 aprendió a distinguir banjos y guitarras. MobileNetV2, entrenado en ImageNet, comprueba si hay suficiente evidencia de esos instrumentos. Si la foto pasa el filtro, cada modelo aporta la mitad de la puntuación final.")
-        st.write("El filtro exige que las tres categorías de interés sumen al menos el 2 % y alcancen al menos una décima parte del valor de la categoría más probable. Puede rechazar instrumentos reales o confundir otros objetos.")
-        st.caption("La versión web procesa la foto en Streamlit. El ejecutable de escritorio la procesa en tu equipo. El verificador no envía la imagen a un servicio externo.")
+                    st.write("La salida binaria queda descartada. Las probabilidades siguientes solo muestran lo que calculó la CNN antes del filtro.")
+                    mostrar_probabilidades(r)
+                st.caption("El filtro puede descartar un instrumento real o aceptar un objeto ajeno. La confianza solo compara dos clases.")
+    with st.expander("Acerca del modelo"):
+        st.write("Cuerdas utiliza únicamente la CNN de banjo y guitarra del NB05 exportada a ONNX en el NB07. La red procesa imágenes RGB de 224 × 224 píxeles y las normaliza internamente.")
+        st.write("La respuesta «Instrumento no reconocido» se basa en la primera capa de agrupación de la misma red. Las imágenes aceptadas muestran la clase de mayor probabilidad, sin alterar las puntuaciones de la CNN.")
+        st.caption("La aplicación web procesa cada foto en Streamlit. El ejecutable de escritorio la procesa en tu equipo.")
 
 if __name__ == "__main__":
     main()

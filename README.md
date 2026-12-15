@@ -1,36 +1,34 @@
-# Cuerdas · Banjo y guitarra
+# Cuerdas · CNN propia de banjo y guitarra
 
-[Probar en Streamlit](https://cuerdas-ml2026.streamlit.app/) · Machine Learning 2026 · NB08 · v2.0
+[Usar la aplicación](https://cuerdas-ml2026.streamlit.app/) · NB08 · Versión 3.0
 
-Carga una foto PNG o JPEG de hasta 10 MB y 24 megapíxeles y pulsa **Clasificar**. El resultado puede ser **Banjo**, **Guitarra** o **Instrumento no reconocido**. El panel de detalles separa las probabilidades de la CNN original de la decisión de la aplicación.
+Carga una foto PNG o JPG de hasta 10 MB y 24 megapíxeles. Pulsa **Clasificar**. Si aparecen varios instrumentos, prueba con una foto que muestre solo uno.
 
-## Cómo decide
+| Respuesta | Qué significa |
+|---|---|
+| Banjo o Guitarra | La foto pasó el filtro y la CNN eligió la clase de mayor probabilidad. |
+| Instrumento no reconocido | La imagen se aleja del patrón de referencia. Puede ser un objeto ajeno o una foto difícil de un instrumento válido. |
+| Archivo inválido | El contenido no se pudo leer como una foto compatible. |
 
-1. La CNN entrenada en el NB05 con el dataset propio y exportada en el NB07 sigue intacta. Recibe RGB de 224 × 224 en float32 con valores de 0 a 255. Normaliza internamente y devuelve dos probabilidades en el orden `banjo`, `guitar`.
-2. [MobileNetV2 del catálogo ONNX](https://github.com/onnx/models/tree/main/validated/vision/classification/mobilenet) evalúa la imagen redimensionada y otra vista que conserva sus proporciones. Se promedian sus salidas softmax. Se suman las [categorías de ImageNet](https://github.com/pytorch/hub/blob/master/imagenet_classes.txt) de banjo (420), guitarra acústica (402) y guitarra eléctrica (546), con índices desde cero.
-3. Si esa suma es menor al 2 % o a la décima parte del valor máximo de las 1000 categorías, se descarta la clasificación binaria. Es una regla de rechazo, no una tercera clase entrenada.
-4. Para las fotos aceptadas se agrupan las guitarras, se normalizan las dos puntuaciones y se promedian en partes iguales con la CNN. Si la puntuación ganadora es menor al 60 %, se recomienda otra foto. La confianza combinada no está calibrada como probabilidad de acierto.
+## Una sola CNN
 
-## Resultados y límites
+Se utiliza el modelo del NB05 recuperado en la evaluación y exportado en el NB07. El ONNX y el orden de las clases permanecen sin cambios. No hay servicios de reconocimiento externos ni descarga de pesos. El servidor de Streamlit procesa las imágenes que se suben a la web. El ejecutable de escritorio las procesa localmente.
 
-En las mismas 77 imágenes reservadas del NB05, con Pillow, la CNN sola acertó 50. La versión 2 acertó 66, confundió 3 y rechazó 8 instrumentos reales. Los rechazos de instrumentos cuentan como errores. La evaluación del conjunto propio no estima la tasa de rechazo de objetos desconocidos. Los fondos complejos, los encuadres parciales y otros instrumentos de cuerda pueden causar errores.
+La CNN recibe RGB de 224 × 224 en float32 con valores entre 0 y 255 y aplica su propia normalización. Devuelve dos probabilidades en el orden `banjo`, `guitar`. La advertencia por debajo del 60 % indica que hay poca diferencia entre las opciones.
 
-## Ejecución
+## Cómo funciona el rechazo
+
+Una copia en memoria de la misma red permite leer los 32 mapas de su primera capa MaxPool. Se comparan la variación y la orientación de los bordes con estadísticas de las 228 fotos de entrenamiento mediante dos distancias de Mahalanobis regularizadas. Para cada distancia se usa como límite el percentil 96 de las 76 fotos de validación. Si alguna distancia supera su límite, la aplicación se abstiene. No se asigna una probabilidad a una tercera clase.
+
+## Evaluación
+
+En las 77 fotos de prueba con el lector Pillow, la CNN sola acertó 50 (64,94 %). Con el rechazo hubo 44 aciertos, 26 confusiones y 7 rechazos de instrumentos reales (57,14 % de aciertos sobre el total). Los 77 archivos contienen instrumentos conocidos. Las pruebas con objetos ajenos se documentan por separado en el NB08. Una foto ajena puede superar el filtro.
+
+## Ejecución local
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-La versión web descarga al iniciar los [pesos de MobileNetV2](https://github.com/onnx/models/blob/c5cae0f1942c8d7727372c7b1f6b485aa39e4421/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx) y comprueba su SHA-256 antes de usarlos. La descarga solo solicita los pesos. Streamlit procesa la fotografía en el servidor de la aplicación. La versión de escritorio incluye los pesos en una carpeta auxiliar para funcionar sin conexión.
-
-## Archivos del proyecto
-
-- `app.py` contiene la interfaz y la lógica de decisión.
-- `modelo_cnn.onnx` contiene la CNN del proyecto.
-- `class_names.json` y `model_contract.json` registran sus clases y preprocesamiento.
-- `requirements.txt` declara las dependencias.
-- `README.md` explica cómo usar y evaluar el sistema.
-
-En Streamlit Community Cloud se usa la rama `main` y el archivo `app.py`. Las fotos del dataset no se publican en este repositorio.
-
+En Streamlit Community Cloud se usa la rama `main` y el archivo `app.py`. El proyecto tiene seis archivos. El código de la interfaz está en `app.py`, la CNN en `modelo_cnn.onnx`, las etiquetas en `class_names.json`, la configuración y estadísticas agregadas en `model_contract.json`, las dependencias en `requirements.txt` y la documentación en `README.md`. El repositorio no incluye las fotos del conjunto privado.
