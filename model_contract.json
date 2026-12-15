@@ -1,0 +1,20 @@
+{
+  "input_shape": [
+    1,
+    224,
+    224,
+    3
+  ],
+  "tipo_entrada": "float32",
+  "canales": "RGB",
+  "rango_pixeles": [
+    0,
+    255
+  ],
+  "normalizacion_interna": true,
+  "preprocesamiento": "RGB, 224x224, bilineal, float32 [0,255]. Rescaling 1/255 dentro de la CNN",
+  "clases": [
+    "banjo",
+    "guitar"
+  ]
+}

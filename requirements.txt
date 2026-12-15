@@ -1,0 +1,5 @@
+streamlit>=1.53
+onnxruntime
+numpy
+pandas
+Pillow
